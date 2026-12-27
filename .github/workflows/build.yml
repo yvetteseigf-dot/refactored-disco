@@ -1,0 +1,159 @@
+
+name: Build QuickClient
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y unzip
+
+      - name: Extract project
+        shell: bash
+        run: |
+          set -e
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          zips = [
+              p for p in Path(".").glob("*.zip")
+              if p.is_file()
+          ]
+
+          if len(zips) != 1:
+              raise SystemExit(
+                  f"Expected exactly one ZIP in repository root, found: {zips}"
+              )
+
+          target = Path("_project")
+          target.mkdir(exist_ok=True)
+
+          with zipfile.ZipFile(zips[0]) as archive:
+              for item in archive.infolist():
+                  name = item.filename
+
+                  if name.startswith("/") or ".." in Path(name).parts:
+                      raise SystemExit(f"Unsafe ZIP path: {name}")
+
+                  destination = target / name
+
+                  if item.is_dir():
+                      destination.mkdir(parents=True, exist_ok=True)
+                      destination.chmod(0o755)
+                  else:
+                      destination.parent.mkdir(parents=True, exist_ok=True)
+                      with archive.open(item) as source:
+                          destination.write_bytes(source.read())
+                      destination.chmod(0o644)
+
+          print(f"Extracted: {zips[0]}")
+          PY
+
+          chmod -R u+rwX _project
+
+      - name: Locate Gradle project
+        shell: bash
+        run: |
+          set -e
+
+          mapfile -t wrappers < <(
+            find _project -type f -name gradlew
+          )
+
+          if [ "${#wrappers[@]}" -ne 1 ]; then
+            echo "Expected exactly one gradlew."
+            echo "Found: ${#wrappers[@]}"
+            find _project \( -name gradlew -o -name build.gradle -o -name build.gradle.kts \)
+            exit 1
+          fi
+
+          PROJECT="$(dirname "${wrappers[0]}")"
+
+          if [ ! -f "$PROJECT/build.gradle" ] && [ ! -f "$PROJECT/build.gradle.kts" ]; then
+            echo "Gradle build file missing!"
+            exit 1
+          fi
+
+          echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
+          echo "Project: $PROJECT"
+
+      - name: Verify project files
+        shell: bash
+        run: |
+          set -e
+          chmod -R u+rwX "$PROJECT"
+
+          echo "Checking ShaderUniformLayout:"
+          find "$PROJECT" -type f -name "ShaderUniformLayout.java" -print
+
+          echo "Checking BufferBuilderMixin:"
+          find "$PROJECT" -type f -name "BufferBuilderMixin.java" -print
+
+          echo "Checking Gradle files:"
+          ls -la "$PROJECT"
+
+      - name: Grant Gradle permission
+        run: chmod +x "$PROJECT/gradlew"
+
+      - name: Check Java and Gradle
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          java -version
+          ./gradlew --version
+
+      - name: Build QuickClient
+        working-directory: ${{ env.PROJECT }}
+        run: ./gradlew clean build --no-daemon --stacktrace
+
+      - name: Collect JAR
+        shell: bash
+        run: |
+          set -e
+          mkdir -p release
+
+          if [ ! -d "$PROJECT/build/libs" ]; then
+            echo "Build output directory not found!"
+            exit 1
+          fi
+
+          find "$PROJECT/build/libs" -maxdepth 1 -type f \
+            -name "*.jar" \
+            ! -name "*-sources.jar" \
+            ! -name "*-javadoc.jar" \
+            -exec cp {} release/ \;
+
+          if [ -z "$(ls -A release)" ]; then
+            echo "No JAR generated!"
+            exit 1
+          fi
+
+          echo "Generated JAR files:"
+          ls -lh release/
+
+      - name: Upload JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickClient-JAR
+          path: release/*.jar
+          if-no-files-found: error
